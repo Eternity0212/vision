@@ -7,19 +7,16 @@ from config.config import (
     CAMERA,
     BOMB_ID,
     TARGET_ID,
-    ZONE_ID,
+    ZONE_ID,  # 相机参数 + 三套颜色编号
     TARGET_HSV,
-    ZONE_HSV,
+    ZONE_HSV,  # 救援锥体、安置区小球阈值
     TARGET_ROI,
-    ZONE_ROI,
-    STOP,
-    POS_LEFT_IS,
-    P4,
-)  # 相机参数 + 三套颜色编号 + 三组阈值 + 方案甲 v5.0 配置
+    ZONE_ROI,  # 救援区、安置区的固定检测范围
+    ARM,
+)  # 单颗判定参数：稳定帧数、中线容差、消失帧数
 from capture.camera import Camera  # 相机模块，负责打开相机、取帧
 from recognize.qr import QrReader  # 二维码
 from recognize.color import ColorFinder  # 找颜色
-from recognize.measure import Measure  # 像素 -> 角度/距离
 from link.serial import Tx  # 串口收发
 
 HEADLESS = sys.platform.startswith("linux") and os.environ.get("DISPLAY") is None
@@ -27,13 +24,8 @@ IDX = CAMERA["index_win"] if sys.platform.startswith("win") else CAMERA["index_l
 
 MODE_CLOSED = 0  # 循迹/发车，闭眼，只发 R
 MODE_BOMB = 1  # 防爆区：由 main_arm.py 负责，本文件收到就忽略
-MODE_P4 = 2  # 转盘：量偏差发 O,±d，守坑位发 G
-MODE_P5 = 3  # 安置区：判中间球居中发 K，停稳后报指定色球 Q,n
-
-# 车前进方向与 off_cm 的对应：直接由 POS_LEFT_IS 推导，不单独配置，避免两个符号参数互相矛盾
-# 画面左=车尾(POS_LEFT_IS=1)  → 盘心偏画面右说明车还没走到 → 前进
-# 画面左=车头(POS_LEFT_IS=3)  → 盘心偏画面右说明车已开过头 → 后退
-ADVANCE_SIGN = 1 if POS_LEFT_IS == 1 else -1
+MODE_P4 = 2  # 转盘：车不动，判离镜头最近的锥体，是/不是目标发 G,1/G,0
+MODE_P5 = 3  # 安置区：单颗判球，是/不是目标发 G,1/G,0，报“是”后锁存
 
 # 画面上的文字用英文，Hershey 字体显示不了中文
 COLOR_EN = {
@@ -45,55 +37,54 @@ COLOR_EN = {
     "蓝": "blue",
     "黑": "blk",
 }
+GREEN = (0, 255, 0)  # 是目标，可抓
+RED = (0, 0, 255)  # 不是目标
 
 
-def find_targets(finder, frame, want=3, names=None, roi=None):
-    """三个目标颜色随机（p4、p5 都是）：扫指定颜色做候选，去重后取半径最大的 want 个"""
-    names = finder.colors if names is None else list(names)
-    groups = finder.find_many(frame, names, roi=roi)  # 一次 HSV 转换扫完所有颜色
+def find_candidates(finder, frame, names, roi=None):
+    """扫一组颜色，返回去重后的 [(颜色, cx, cy, r), ...]，半径从大到小"""
+    groups = finder.find_many(frame, list(names), roi=roi)
     cands = []
-    for name in names:
-        for cx, cy, r, _ in groups[name]:
-            dup = False
-            for c in cands:  # 圆心太近，判为同一颗，不重复计数
-                if abs(c[0] - cx) < r and abs(c[1] - cy) < r:
-                    dup = True
-                    break
-            if not dup:
-                cands.append((cx, cy, r))
-    if len(cands) < want:
+    for name, hits in groups.items():
+        for cx, cy, r, _ in hits:
+            cands.append((name, cx, cy, r))
+    cands.sort(key=lambda t: t[3], reverse=True)  # 半径大的优先
+    keep = []
+    for name, cx, cy, r in cands:
+        dup = False
+        for k in keep:  # 圆心落在已保留的圆里，判为同一颗（深蓝暗面也会被黑色同时圈住）
+            if abs(k[1] - cx) < r and abs(k[2] - cy) < r:
+                dup = True
+                break
+        if not dup:
+            keep.append((name, cx, cy, r))
+    return keep
+
+
+def pick_center(cands, width):
+    """单颗作业：优先画面中线附近、半径最大的那颗，没有就退回全画面最大"""
+    if not cands:
         return None
-    cands.sort(key=lambda t: t[2], reverse=True)  # 半径大的优先
-    cands = cands[:want]
-    cands.sort(key=lambda t: t[0])  # 再按 cx 从左到右
-    return cands
+    near = [c for c in cands if abs(c[1] - width / 2.0) <= width * ARM["center_tol"]]
+    return max(near or cands, key=lambda t: t[3])
 
 
-def box_colors(finder, frame, items, want, roi=None):
-    """按二维码指定的目标色上色：目标物绿色，其余红色；还没对上目标色就全黄"""
-    if want is None:
-        return [(0, 255, 255)] * len(items)
-    hit = finder.find(frame, want, roi=roi)
-    if hit is None:
-        return [(0, 255, 255)] * len(items)
-    i = min(range(len(items)), key=lambda k: abs(items[k][0] - hit[0]))
-    return [(0, 255, 0) if k == i else (0, 0, 255) for k in range(len(items))]
-
-
-def pos_number(idx):
-    """排序后的下标 -> 位置编号。最左 0、最右 2，中间永远是 2 号位"""
-    if idx == 1:
-        return 2
-    if POS_LEFT_IS == 1:
-        return 1 if idx == 0 else 3
-    return 3 if idx == 0 else 1
+def same_cone(a, b):
+    """两次检测是不是同一颗：颜色相同、圆心和半径没大幅跳动"""
+    return (
+        a is not None
+        and b is not None
+        and a[0] == b[0]
+        and abs(a[1] - b[1]) <= ARM["stable_px"]
+        and abs(a[2] - b[2]) <= ARM["stable_px"]
+        and abs(a[3] - b[3]) <= ARM["stable_r"]
+    )
 
 
 def main():
     qr = QrReader()
     target_finder = ColorFinder(TARGET_HSV, allow_tall=True)  # 转盘救援目标：锥体细高，放宽实心度
     zone_finder = ColorFinder(ZONE_HSV)  # 安置区小球颜色
-    m = Measure()
     tx = Tx().open()
 
     ids = [None, None, None]  # 二维码三位：0排爆 1救援 2安置
@@ -101,21 +92,36 @@ def main():
     mode = MODE_CLOSED  # 由电控下发切换
     last_data = time.time()  # 上次发出周期报文的时刻
 
-    p4 = {
-        "adjusted": 0,
-        "settled": False,
-        "last_o": 0.0,
-        "last_g": 0.0,
-        "g_cx": None,
-        "g_stable": 0,
+    # p4：转盘只看最近一颗，answer/last_name 用来避免同一颗重复报
+    p4 = {"answer": None, "last_name": None, "done": False}
+    # p5：单颗判球，stable 累计稳定帧数，miss 累计看不到的帧数，done 后不再观察
+    p5 = {
+        "color": None,
+        "cx": None,
+        "cy": None,
+        "rad": 0,
+        "stable": 0,
+        "miss": 0,
+        "answer": None,
+        "last": None,
+        "done": False,
     }
-    p5 = {"centered": 0, "stopped": False, "q_sent": False}
 
     def reset_p4():
-        p4.update(adjusted=0, settled=False, last_o=0.0, last_g=0.0, g_cx=None, g_stable=0)
+        p4.update(answer=None, last_name=None, done=False)
 
     def reset_p5():
-        p5.update(centered=0, stopped=False, q_sent=False)
+        p5.update(
+            color=None,
+            cx=None,
+            cy=None,
+            rad=0,
+            stable=0,
+            miss=0,
+            answer=None,
+            last=None,
+            done=False,
+        )
 
     try:
         with Camera(
@@ -159,129 +165,109 @@ def main():
                             print(f"锁定 {code} -> 排爆{colors[0]} 救援{colors[1]} 安置{colors[2]}")
 
                 elif mode == MODE_P4:
-                    # 转盘：三目标取平均 cx = 盘心投影；先精调，再守坑位
-                    items = find_targets(target_finder, frame, roi=TARGET_ROI)
-                    if items is None:
-                        tx.send("N")  # 这个窗口没看到，电控只记日志
-                    else:
-                        w = CAMERA["width"]
-                        mean_cx = sum(it[0] for it in items) / 3.0
-                        dists = [m.distance(it[2]) for it in items]
-                        if any(d is None for d in dists):
-                            tx.send("N")
-                        else:
-                            mean_dist = sum(dists) / 3.0
-                            if not p4["settled"]:
-                                # 精调阶段：发 O,±d 让车走一小步
-                                if time.time() - p4["last_o"] >= P4["o_lock_s"]:
-                                    off_cm = (mean_cx - w / 2.0) * mean_dist / m.f
-                                    if (
-                                        abs(off_cm) <= P4["off_tol_cm"]
-                                        or p4["adjusted"] >= P4["max_adjust"]
-                                    ):
-                                        p4["settled"] = True
-                                        print("偏差已收敛 -> 开始守坑位")
-                                    else:
-                                        step = min(int(round(abs(off_cm))), P4["max_step_cm"])
-                                        forward = (1 if off_cm > 0 else -1) * ADVANCE_SIGN
-                                        sign = "+" if forward > 0 else "-"
-                                        tx.send_now(f"O,{sign}{step}")
-                                        p4["adjusted"] += 1
-                                        p4["last_o"] = time.time()
-                                        print(f"偏差 {off_cm:.1f}cm -> 发 O,{sign}{step}")
+                    # 转盘：车不动，只看离镜头最近（画面里最大）的那颗锥体
+                    w = CAMERA["width"]
+                    cands = find_candidates(target_finder, frame, TARGET_HSV.keys(), TARGET_ROI)
+                    cone = cands[0] if cands else None
+                    if cone is not None and not p4["done"]:
+                        name, cx, cy, r = cone
+                        ok = name == colors[1]
+                        # 换了一颗（颜色变了）才再报，避免转盘转动时每帧刷串口
+                        if name != p4["last_name"] or ok != p4["answer"]:
+                            tx.send_now("G,1" if ok else "G,0")
+                            p4["answer"] = ok
+                            p4["last_name"] = name
+                            if ok:
+                                p4["done"] = True
+                                print(f"救援区最近的是{name}，是目标 -> 发 G,1")
                             else:
-                                # 守坑位：目标色落到 B 坑就喊抓，车全程不动
-                                # 目标色是扫码得到的 colors[1]，单独找它，不依赖候选里的颜色名
-                                b_tol = P4["b_tol_px"] if P4["b_tol_px"] is not None else w / 10.0
-                                target = target_finder.find(frame, colors[1])
-                                if target is None:
-                                    p4["g_cx"] = None
-                                    p4["g_stable"] = 0
-                                else:
-                                    cx = target[0]
-                                    if (
-                                        p4["g_cx"] is not None
-                                        and abs(cx - p4["g_cx"]) <= P4["g_stable_px"]
-                                    ):
-                                        p4["g_stable"] += 1
-                                    else:
-                                        p4["g_stable"] = 0
-                                    p4["g_cx"] = cx
-                                    if (
-                                        p4["g_stable"] >= P4["g_stable_frames"]
-                                        and abs(cx - w / 2.0) <= b_tol
-                                        and time.time() - p4["last_g"] >= P4["g_lock_s"]
-                                    ):
-                                        tx.send_now("G")
-                                        p4["last_g"] = time.time()
-                                        p4["g_stable"] = 0
-                                        print("目标到 B 坑且稳定 -> 发 G")
-                        if not HEADLESS:
-                            cols = box_colors(target_finder, frame, items, colors[1], TARGET_ROI)
-                            for i, it in enumerate(items):
-                                cv2.circle(frame, (it[0], it[1]), it[2], cols[i], 2)
+                                print(f"救援区最近的是{name}，不是目标 -> 发 G,0")
+                    if not HEADLESS:
+                        if cone is not None:
+                            name, cx, cy, r = cone
+                            ok = name == colors[1]
+                            cv2.circle(frame, (cx, cy), r, GREEN if ok else RED, 2)
                             cv2.putText(
                                 frame,
-                                f"O:{p4['adjusted']} G:{p4['settled']} tgt:{COLOR_EN.get(colors[1], colors[1])}",
-                                (20, 40),
+                                f"{COLOR_EN.get(name, name)} {'OK' if ok else 'NO'}",
+                                (max(0, cx - r), max(20, cy - r - 8)),
                                 cv2.FONT_HERSHEY_SIMPLEX,
-                                0.8,
-                                (0, 255, 0),
+                                0.7,
+                                GREEN if ok else RED,
                                 2,
                             )
+                        cv2.putText(
+                            frame,
+                            f"p4 tgt:{COLOR_EN.get(colors[1], colors[1])} done:{p4['done']}",
+                            (20, 40),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.8,
+                            GREEN,
+                            2,
+                        )
 
                 elif mode == MODE_P5:
-                    # 安置区：先判中间球居中发 K，停稳后再报指定色球在几号位
-                    items = find_targets(zone_finder, frame, names=ZONE_ID.values(), roi=ZONE_ROI)
-                    if items is None:
-                        p5["centered"] = 0  # 少一个球就不判，连计数清零
-                    else:
-                        mid = items[1]  # 按 cx 排序取中间那个 = 2 号位球
-                        ang = m.angle(mid[0])
-                        if not p5["stopped"]:
-                            if abs(ang) < STOP["center_deg"]:
-                                p5["centered"] += 1
-                                if p5["centered"] >= STOP["lock_frames"]:
-                                    tx.send_now("K")
-                                    p5["stopped"] = True
-                                    print("安置区中间球居中 -> 发 K")
-                            else:
-                                p5["centered"] = 0
-                        elif not p5["q_sent"]:
-                            # 二维码指定的安置区色小球单独找一次，再用它和最接近的候选对位置
-                            target = zone_finder.find(frame, colors[2], roi=ZONE_ROI)
-                            if target is not None:
-                                best = min(
-                                    range(len(items)), key=lambda i: abs(items[i][0] - target[0])
-                                )
-                                gap = (items[2][0] - items[0][0]) / 2.0  # 三球跨度的一半
-                                if abs(items[best][0] - target[0]) <= gap:  # 目标球真在候选里
-                                    pos = pos_number(best)
-                                    tx.send_now(f"Q,{pos}")
-                                    p5["q_sent"] = True
-                                    print(f"安置区 {colors[2]} 球在 {pos} 号位 -> 发 Q,{pos}")
-                        if not HEADLESS:
-                            cols = box_colors(zone_finder, frame, items, colors[2], ZONE_ROI)
-                            for i, it in enumerate(items):
-                                cv2.circle(frame, (it[0], it[1]), it[2], cols[i], 2)
-                                cv2.putText(
-                                    frame,
-                                    str(pos_number(i)),
-                                    (it[0] - 8, it[1] - it[2] - 6),
-                                    cv2.FONT_HERSHEY_SIMPLEX,
-                                    0.7,
-                                    cols[i],
-                                    2,
-                                )
+                    # 安置区：一次只判一颗，稳定后报；报“是”后锁存，后面不再观察
+                    w = CAMERA["width"]
+                    cands = find_candidates(zone_finder, frame, ZONE_ID.values(), ZONE_ROI)
+                    ball = pick_center(cands, w)
+                    if ball is None:
+                        p5["miss"] += 1
+                        if p5["miss"] >= ARM["clear_frames"]:  # 球离开视野，允许下一颗重新判
+                            p5["color"] = None
+                            p5["stable"] = 0
+                            p5["last"] = None
+                    elif not p5["done"]:
+                        p5["miss"] = 0
+                        name, cx, cy, r = ball
+                        if (
+                            p5["color"] == name
+                            and p5["cx"] is not None
+                            and abs(cx - p5["cx"]) <= ARM["stable_px"]
+                            and abs(cy - p5["cy"]) <= ARM["stable_px"]
+                            and abs(r - p5["rad"]) <= ARM["stable_r"]
+                        ):
+                            p5["stable"] += 1
+                        else:
+                            p5["stable"] = 1
+                        p5["color"] = name
+                        p5["cx"], p5["cy"], p5["rad"] = cx, cy, r
+                        if p5["stable"] >= ARM["stable_frames"]:
+                            ok = name == colors[2]
+                            # 每一颗只报一次；换球或结果变了才再报
+                            if ok != p5["answer"] or not same_cone(p5["last"], ball):
+                                tx.send_now("G,1" if ok else "G,0")
+                                p5["answer"] = ok
+                                p5["last"] = ball
+                                if ok:
+                                    p5["done"] = True
+                                    print(f"安置区{name}是目标 -> 发 G,1，后面不再观察")
+                                else:
+                                    print(f"安置区{name}不是目标 -> 发 G,0")
+                    if not HEADLESS:
+                        if ball is not None:
+                            name, cx, cy, r = ball
+                            ok = name == colors[2]
+                            cv2.circle(frame, (cx, cy), r, GREEN if ok else RED, 2)
                             cv2.putText(
                                 frame,
-                                f"K:{p5['stopped']} Q:{p5['q_sent']} tgt:{COLOR_EN.get(colors[2], colors[2])}",
-                                (20, 40),
+                                COLOR_EN.get(name, name),
+                                (max(0, cx - r), max(20, cy - r - 8)),
                                 cv2.FONT_HERSHEY_SIMPLEX,
-                                0.8,
-                                (0, 255, 0),
+                                0.7,
+                                GREEN if ok else RED,
                                 2,
                             )
+                        cv2.putText(
+                            frame,
+                            f"p5 tgt:{COLOR_EN.get(colors[2], colors[2])} "
+                            f"st:{p5['stable']} done:{p5['done']}",
+                            (20, 40),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.8,
+                            GREEN,
+                            2,
+                        )
 
                 # R 兜底：超过 200ms 没有真的发出周期报文才补一条
                 if time.time() - last_data > 0.2:
