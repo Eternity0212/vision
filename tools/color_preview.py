@@ -32,7 +32,9 @@ from recognize.qr import QrReader
 PORT = 8001
 QUALITY = int(os.environ.get("PV_QUALITY", "50"))  # 推流 JPEG 质量，环境变量 PV_QUALITY 可覆盖
 PREVIEW_W = int(os.environ.get("PV_W", "800"))  # 推流宽，PV_W 可覆盖（调焦时设 1280 看原图清晰度）
-PREVIEW_H = int(os.environ.get("PV_H", "450"))  # 推流高，PV_H 可覆盖
+PREVIEW_H = int(os.environ.get("PV_H", "450"))
+CAM_W = int(os.environ.get("CV_W", CAMERA["width"]))
+CAM_H = int(os.environ.get("CV_H", CAMERA["height"]))  # 推流高，PV_H 可覆盖
 # 推流分辨率只影响浏览器看到的画面，识别和二维码解码始终在相机原图 1280x720 上做
 
 GROUPS = {"bomb": BOMB_HSV, "target": TARGET_HSV, "zone": ZONE_HSV}
@@ -117,7 +119,7 @@ if(!picking)return;var p=at(e);
 if(p[0]<0||p[1]<0||p[0]>SW||p[1]>SH)return;
 if(!p1){p1=p;show(p1,p1);}
 else{var a=[Math.min(p1[0],p[0]),Math.min(p1[1],p[1])],b=[Math.max(p1[0],p[0]),Math.max(p1[1],p[1])];
-var kx=1280/SW,ky=720/SH;
+var kx=__CW__/SW,ky=__CH__/SH;
 fetch('/roi?group='+g+'&x1='+Math.round(a[0]*kx)+'&y1='+Math.round(a[1]*ky)+
 '&x2='+Math.round(b[0]*kx)+'&y2='+Math.round(b[1]*ky));
 picking=false;p1=null;sel.style.display='none';tip.style.display='none';
@@ -143,6 +145,8 @@ class Handler(BaseHTTPRequestHandler):
                 .replace("__GROUP_KEY__", CURRENT)
                 .replace("__SW__", str(PREVIEW_W))
                 .replace("__SH__", str(PREVIEW_H))
+                .replace("__CW__", str(CAM_W))
+                .replace("__CH__", str(CAM_H))
             ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -163,7 +167,7 @@ class Handler(BaseHTTPRequestHandler):
                 x1, y1, x2, y2 = [int(q[k][0]) for k in ("x1", "y1", "x2", "y2")]
             except (KeyError, ValueError):
                 x1 = y1 = x2 = y2 = -1
-            if g in GROUPS and 0 <= x1 < x2 <= 1280 and 0 <= y1 < y2 <= 720:
+            if g in GROUPS and 0 <= x1 < x2 <= __CW__ and 0 <= y1 < y2 <= __CH__:
                 ROI_STATE[g] = (x1, y1, x2, y2)
                 print(f"{g} ROI = {(x1, y1, x2, y2)}", flush=True)
             self.send_response(204)
@@ -351,8 +355,8 @@ def main():
     idx = CAMERA["index_win"] if sys.platform.startswith("win") else CAMERA["index_linux"]
     with Camera(
         index=idx,
-        width=CAMERA["width"],
-        height=CAMERA["height"],
+        width=CAM_W,
+        height=CAM_H,
         fps=CAMERA["fps"],
         warmup=CAMERA["warmup"],
         auto_exposure=CAMERA["auto_exposure"],
