@@ -155,18 +155,34 @@ if __name__ == "__main__":
     ) as cam:
         last_print = None  # 同一个码不重复刷屏
         while True:
-            frame = cam.read()  # 要一帧画面存进frame
+            try:
+                frame = cam.read()  # 要一帧画面存进frame
+            except RuntimeError as e:  # 相机掉线：自动重连，别让测试崩掉
+                print(f"相机异常:{e}，开始重连")
+                cam.close()
+                while True:
+                    time.sleep(0.2)
+                    try:
+                        cam.open()
+                        print("相机已重连")
+                        break
+                    except RuntimeError as err:
+                        print(f"重连失败:{err}")
+                        cam.close()
+                continue
             if frame is None:
                 continue
             code = qr.feed(frame)  # 把这一帧塞进feed--认出编码 or 没认出编码
             # 如果存在code且code和上一次打印的不同
-            if code is not None and code != last_print:  # 防止253不停刷屏
-                print(
-                    f"码:{code} | 排爆物:{BOMB_ID[int(code[0])]} | "
-                    f"优先救援:{TARGET_ID[int(code[1])]} | "
-                    f"安置区:{ZONE_ID[int(code[2])]}"
-                )
-                last_print = code
+            if code is not None:
+                if code != last_print:  # 防止253不停刷屏
+                    print(
+                        f"码:{code} | 排爆物:{BOMB_ID[int(code[0])]} | "
+                        f"优先救援:{TARGET_ID[int(code[1])]} | "
+                        f"安置区:{ZONE_ID[int(code[2])]}"
+                    )
+                    last_print = code
+                qr.text = None  # test mode: unlock so next different code can be read
             if headless:
                 continue
             cv2.imshow("qr", frame)
