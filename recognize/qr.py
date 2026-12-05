@@ -24,6 +24,7 @@ class QrReader:
         self.last_text = None  # 最近一次解出的数字串
         self.last_side = 0  # 最近一次识别框短边
         # zbar 对远处小码无能为力，zxing 跑得慢，放后台线程，避免卡住主循环
+        # _slow_busy 保证同一时刻只有一个兜底线程，防止任务堆积
         self._slow_lock = threading.Lock()
         self._slow_result = None
         self._slow_busy = False
@@ -37,11 +38,13 @@ class QrReader:
 
     def feed(self, frame):
         if self.text is not None:  # 已锁定就不再重复解码
+            # 锁存后即使画面换了码也不会改；测试模式会手动把 text 置回 None
             return self.text
         # 1) 先看后台兜底线程有没有结果
         slow = None
         with self._slow_lock:
             if self._slow_result is not None:
+                # 结果只取一次就清空，避免同一个结果被重复确认
                 slow = self._slow_result
                 self._slow_result = None
                 self._slow_busy = False
@@ -51,11 +54,13 @@ class QrReader:
                 self.last_box = box
                 self.last_side = min(box[2], box[3])
             self.last_text = text
+            # 慢路径能解出来通常已经足够稳，直接当作确认通过
             if self._valid(text) and self.last_side >= self.min_side_px:
                 self.text = text
                 self._hit = self.confirm_frames
                 return text
         # 2) 本帧走 zbar 快路径
+        # 快路径同步跑：原图直接解码，毫秒级；解不出才在下一帧排慢路径
         try:
             results = zbar_decode(frame, symbols=[ZBarSymbol.QRCODE])
         except Exception:
@@ -64,6 +69,7 @@ class QrReader:
         if results:
             best = max(results, key=lambda r: r.rect.width * r.rect.height)
             x, y, w, h = best.rect
+            # 用短边当物理尺寸，太小说明码还太远
             side = min(w, h)
             text = best.data.decode("ascii", "ignore").strip()  # 去掉首尾空白
             text = "".join(ch for ch in text if ch.isdigit())
@@ -75,6 +81,7 @@ class QrReader:
                 if text == self._last:  # 连续命中
                     self._hit += 1
                 else:
+                    # 换内容就从头数，防止两个码交替出现时互相凑数
                     self._last = text
                     self._hit = 1
                 if self._hit >= self.confirm_frames:
@@ -87,24 +94,29 @@ class QrReader:
 
     def _start_slow(self, frame):
         """zbar 没结果时，起一个后台线程用 zxing 找小码，不阻塞主循环"""
+        # 单飞：已有线程在跑、或距上次不足 1 秒，就直接跳过
         if zxingcpp is None or not self._slow_enabled or self._slow_busy:
             return
         if time.time() - self._slow_last < self._slow_interval:
             return
+        # 记的是“尝试时刻”，解不出也要等满间隔
         self._slow_last = time.time()
         self._slow_busy = True
+        # 必须拷贝一帧：主线程下一轮 read 会覆盖原图
         threading.Thread(target=self._slow_scan, args=(frame.copy(),), daemon=True).start()
 
     def _slow_scan(self, frame):
         result = None
         try:
             scale = self._slow_scale
+            # 放大 3 倍，让 zbar 解不出的小码变得可读
             big = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
             for r in zxingcpp.read_barcodes(big):
                 text = "".join(ch for ch in r.text if ch.isdigit())
                 if not self._valid(text):
                     continue
                 result = (text, self._box_from_position(r, scale, frame.shape))
+                # 取第一个有效码就够了，后面的不再试
                 break
         except Exception:
             result = None
@@ -116,6 +128,7 @@ class QrReader:
     @staticmethod
     def _box_from_position(r, scale, shape):
         try:
+            # 坐标是在放大图上量的，除回 scale 并夹到原图范围内
             p = r.position
             xs = [p.top_left.x, p.top_right.x, p.bottom_right.x, p.bottom_left.x]
             ys = [p.top_left.y, p.top_right.y, p.bottom_right.y, p.bottom_left.y]
@@ -131,6 +144,7 @@ class QrReader:
     def _valid(text):
         if len(text) != 3 or not text.isdigit():
             return False  # 不是三位纯数字就跳过
+        # 三位分别对应 排爆物/救援目标/安置区，任一位不在表里都算错码
         return int(text[0]) in BOMB_ID and int(text[1]) in TARGET_ID and int(text[2]) in ZONE_ID
 
 

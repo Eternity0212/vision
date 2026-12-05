@@ -29,6 +29,7 @@ class Tx:  # 定义一个发送类
         if self.ser is None:
             return False
         now = time.time()
+        # 所有普通报文共用一个 10Hz 上限，防止带宽被刷满
         if now - self._last < self.interval:  # 规定了最少隔0.1s才能再寄
             return False
         self._last = now  # 把这次发送的时间保存下来
@@ -38,12 +39,14 @@ class Tx:  # 定义一个发送类
             )  # 发送的每条msg以换行结尾然后都要转换成ascii码，最后用write推送
             return True
         except Exception:
+            # 写失败按掉线处理：置空后后续 send 直接返回 False，不阻塞主循环
             self.ser = None
             return False
 
     def send_now(self, msg):  # 事件报文：不节流，立即发（K / Q / O / G 用这个）
         if self.ser is None:
             return False
+        # 刷新 _last 相当于重开节流窗口，避免同一帧再补一条 R 占带宽
         self._last = time.time()
         try:
             self.ser.write((msg + "\n").encode("ascii"))
@@ -60,13 +63,16 @@ class Tx:  # 定义一个发送类
             if n > 0:
                 self._rx_buf += self.ser.read(n)  # 先攒起来，防止半条命令
         except Exception:
+            # 串口掉线：置空，下一轮 send 会直接返回 False
             self.ser = None
             return None
         cmd = None
+        # 一次 read 可能积压多条命令，按 \n 逐行切开
         while b"\n" in self._rx_buf:  # 按行切开
             line, self._rx_buf = self._rx_buf.split(b"\n", 1)
             line = line.strip()
             if line:
+                # 积压多条时前面的已过时，只执行最新这条
                 cmd = line.decode("ascii", "ignore")  # 只留最后一条完整的
         return cmd
 

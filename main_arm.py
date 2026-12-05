@@ -40,6 +40,7 @@ except Exception:  # 没装就只用 zbar
 HEADLESS = sys.platform.startswith("linux") and os.environ.get("DISPLAY") is None
 IDX = CAMERA["index_win"] if sys.platform.startswith("win") else CAMERA["index_linux"]
 
+# 阶段由电控用 M,n 报文切换；不在这两个值里的模式只回心跳、不做动作
 MODE_CLOSED = 0  # 发车前：只扫二维码
 MODE_P3 = 1  # 防爆区：逐个判球
 
@@ -71,6 +72,7 @@ def find_balls(frame):
     small = cv2.resize(sub, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
     hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)  # 整帧只转一次 HSV
     h, w = small.shape[:2]
+    # h,w 是缩略图尺寸，下面所有面积阈值都按缩略图像素算
     limit = MAX_AREA_RATIO * w * h  # 超过半屏的色块不要
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))  # 开运算核，去噪点
     found = []
@@ -83,16 +85,21 @@ def find_balls(frame):
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         for c in contours:
             area = cv2.contourArea(c)
+            # s² 把原图 800 像素的面积门槛换算到缩略图；超 limit 的多半是背景/衣物
             if area < MIN_AREA * s * s or area > limit:  # 太小是噪点，太大是背景
                 continue
             (cx, cy), radius = cv2.minEnclosingCircle(c)  # 最小外接圆
+            # 8 按原图像素算，缩略图上半径门槛要乘 s
             if radius < 8 * s:  # 半径太小不要
                 continue
+            # 圆的理论面积是 πr²≈3.14r²，1.1r² 相当于外接圆填充率只有 0.35
             if area < 1.1 * radius * radius:  # 外接圆填充率太低：细长/镂空
                 continue
+            # 实心度 = 轮廓面积 / 凸包面积，完整圆面接近 1，凹陷多就低
             hull = cv2.contourArea(cv2.convexHull(c))  # 凸包面积
             if hull <= 0 or area / hull < 0.85:  # 凹陷太多：衣褶、影子
                 continue
+            # 缩略图坐标 ÷s 还原到原图，再加 ROI 左上角偏移
             found.append((name, int(cx / s) + x1, int(cy / s) + y1, int(radius / s)))
     return found
 
@@ -163,16 +170,20 @@ def read_qr(frame, last_slow):
     慢路径 1 秒最多跑一次。裁中间是因为码在扫码位就在画面中央，
     整帧放大 3 倍要 2.4 秒，裁中间只要 0.3 秒，还不耽误发心跳。
     """
+    # 快路径：zbar 直接解原图，毫秒级，绝大多数帧走这里
     results = zbar_decode(frame, symbols=[ZBarSymbol.QRCODE])
     if results:
+        # 一帧里可能有多个码，取面积最大的当作“正对着的那张”
         best = max(results, key=lambda r: r.rect.width * r.rect.height)
         text = "".join(ch for ch in best.data.decode("ascii", "ignore") if ch.isdigit())
         side = min(best.rect.width, best.rect.height)
         if code_ok(text) and side >= QR["min_side_px"]:
             return text, side, last_slow
+    # 慢路径限频 1 秒 1 次：3 倍放大很吃 CPU，太频繁会拖慢主循环、耽误心跳
     now = time.time()
     if zxingcpp is None or now - last_slow < 1.0:
         return None, 0, last_slow
+    # 先记时刻再解码：解不出也等满 1 秒，避免每帧重复跑
     last_slow = now
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape
@@ -188,6 +199,7 @@ def read_qr(frame, last_slow):
             p = r.position
             xs = [p.top_left.x, p.top_right.x, p.bottom_right.x, p.bottom_left.x]
             ys = [p.top_left.y, p.top_right.y, p.bottom_right.y, p.bottom_left.y]
+            # 坐标是在放大 3 倍后的图上量的，尺寸要除回去
             side = min(max(xs) - min(xs), max(ys) - min(ys)) / 3.0
             if side >= QR["min_side_px"]:
                 return text, side, last_slow
@@ -246,6 +258,7 @@ def main():
                     continue
 
                 # ---- 1. 接收电控命令 ----
+                # 只处理 M,n；其它报文一律忽略，解析失败就沿用旧模式
                 cmd = tx.read_cmd()
                 if cmd is not None and cmd.startswith("M,"):
                     try:
@@ -257,18 +270,22 @@ def main():
                             print(f"切换阶段 -> {new_mode}")
                         mode = new_mode
                         if new_mode == MODE_P3:  # 新车位，清空上一次判定
+                            # 每来一次 M,1 都当新车位：sent 复位后才允许对这颗球重新下结论
                             last_name = None
                             stable = 0
                             sent = False
                             sent_ok = None
                             miss = 0
+                    # 其它阶段号：记下来但不做事，避免把未实现模式当 P3 处理
                     elif new_mode != mode:
                         mode = new_mode
                         print(f"模式 {mode} 未实现，只发心跳 R")
 
                 # ---- 2. 发车前：画面定住后读二维码 ----
                 if want is None and mode == MODE_CLOSED:
+                    # want 一旦锁定就不再扫码；中途 M,0 回来也不重扫，防止换码
                     diff, prev_small = frame_still(prev_small, frame)
+                    # 灰度平均差 ≤ still_diff 才算静止；臂还在伸长、车身晃时会重新计数
                     if diff is not None and diff <= QR["still_diff"]:
                         still += 1
                     else:
@@ -276,11 +293,14 @@ def main():
                     if still >= QR["still_frames"]:  # 连续静止够久才扫
                         code, side, last_slow = read_qr(frame, last_slow)
                         if code is not None:
+                            # 同一个码连续出现才累加，换码就从头数，防单帧误码
                             hit_count = hit_count + 1 if code == hit_text else 1
                             hit_text = code
                             if hit_count >= QR["confirm_frames"]:  # 连续确认几帧
                                 first, second, third = int(code[0]), int(code[1]), int(code[2])
+                                # 第 1 位查排爆物颜色表；后两位原样随 T 报文发给电控
                                 want = BOMB_ID[first]
+                                # T 是事件报文，send_now 立即发，不受 10Hz 节流
                                 tx.send_now(f"T,{first},{second},{third}")
                                 print(f"锁定 {code} -> 排爆目标色 {want}")
                         else:
@@ -299,11 +319,13 @@ def main():
 
                 # ---- 3. 防爆区：判这一颗球 ----
                 elif want is not None and mode == MODE_P3:
+                    # 只判“车对着的那颗”：先挑中线附近最大的，找不到再退全画面最大
                     balls = find_balls(frame)
                     hit = pick_ball(balls, frame.shape[1])
                     det = None
                     if hit is not None:  # 找到了就收紧圆
                         name, cx, cy, r = hit
+                        # 霍夫圆把颜色掩膜的毛边修到真实球缘，半径更准
                         det = (name,) + refine_circle(frame, cx, cy, r)
 
                     if det is None:  # 画面里没有球
@@ -317,6 +339,7 @@ def main():
                     else:
                         name, cx, cy, r = det
                         miss = 0
+                        # 颜色相同且圆心/半径都在容差内才算“没变”；车没停稳时这里会一直清零
                         if (
                             last_name == name
                             and abs(cx - last_cx) <= ARM["stable_px"]
@@ -328,7 +351,9 @@ def main():
                             stable = 1  # 变化太大，重新数
                         last_name, last_cx, last_cy, last_r = name, cx, cy, r
 
+                        # 一颗球只发一次 G：sent 置位后不重复，靠 M,1 或连续丢失来复位
                         if stable >= ARM["stable_frames"] and not sent:  # 稳定够久才下结论
+                            # 颜色与二维码 A 位一致才可抓
                             sent_ok = name == want
                             sent = True
                             tx.send_now("G,1" if sent_ok else "G,0")
@@ -366,8 +391,10 @@ def main():
                         )
 
                 # ---- 4. 心跳 ----
+                # 约 5Hz 发 R，走 send 的 10Hz 节流；电控收不到心跳会当视觉掉线
                 if time.time() - last_beat > 0.2:
                     if tx.send("R"):
+                        # 只有真发出去才更新时间，串口没接上时会持续重试
                         last_beat = time.time()
 
                 if not HEADLESS:

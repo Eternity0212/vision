@@ -38,6 +38,7 @@ class ColorFinder:
         """一次 HSV 转换同时找多个颜色，返回 {颜色名:[(cx,cy,r,填充率),...]}
         主程序每帧要扫好几种颜色，共用一次转换能省掉大量 CPU"""
         s = DETECT_SCALE
+        # 0.5 = 先缩一半再算，速度约 3 倍；坐标和面积都要乘/除 s 才能还原
         if roi is not None:  # 只在指定区域内算，省掉整幅图的转换和掩膜
             x1, y1, x2, y2 = roi
             sub = frame[y1:y2, x1:x2]
@@ -48,6 +49,7 @@ class ColorFinder:
             sub = cv2.resize(sub, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
         hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)  # 整帧只转一次
         h, w = sub.shape[:2]
+        # 这里是缩略图尺寸，lim 按缩略图像素算
         lim = self._max_area_ratio * h * w
         min_area = self._min_area * s * s  # 面积阈值跟着缩放走，语义仍是原图的 800 像素
         out = {}
@@ -73,6 +75,7 @@ class ColorFinder:
                 # 衣褶、线缆、影子这类细长或镂空的形状填充率低、凹陷多，一律不要
                 if area < 1.1 * radius * radius:  # 外接圆填充率 < 0.35
                     continue
+                # 实心度 = 轮廓面积 / 凸包面积，球和圆台接近 1，衣褶/线缆很低
                 hull = cv2.contourArea(cv2.convexHull(c))
                 if hull <= 0:
                     continue
@@ -80,12 +83,15 @@ class ColorFinder:
                 if solid < 0.85:  # 实心度 < 0.85（凹陷太多）
                     # 圆台/锥体：细高、被夹爪啃掉一块、底下还带反光，实心度到不了 0.85
                     # 放宽成“高度 ≥1.2 倍宽度 + 填充率 ≥0.35”，球类不满足细高条件，仍走严格判据
+                    # 只有 allow_tall=True（锥体组）才走这个放宽分支，球类仍按 0.85 卡
                     bx, by, bw, bh = cv2.boundingRect(c)
                     if not (self._allow_tall and bh >= 1.2 * bw and area >= 1.1 * radius * radius):
                         continue
+                # ÷s 还原到原图坐标，再补 ROI 左上角偏移；最后一项是填充率 area/r²
                 res.append(
                     (int(cx / s) + x1, int(cy / s) + y1, int(radius / s), area / (radius * radius))
                 )
+            # 按半径降序，find() 直接取第一个就是最大块
             res.sort(key=lambda t: t[2], reverse=True)
             out[color_name] = res
         return out
