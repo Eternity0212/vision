@@ -9,8 +9,8 @@ FAIL_DIR = os.path.join(
 CAMERA = {
     "index_win": 0,
     "index_linux": 10,  # USB 摄像头枚举在 /dev/video10（video0~9 是 MIPI/ISP 节点）
-    "width": 1920,  # 2026-12-05 远距离扫码尝试 1080p（未上板验证，用户确认担风险）
-    "height": 1080,
+    "width": 1280,  # 实测 1080p 摄像头打不开（重连死循环），回退 720p
+    "height": 720,
     "fps": 30,
     "warmup": 5,  # "打开摄像头先扔掉前五帧，因为前五帧刚打开会过曝"
     "auto_exposure": 0.25,  # V4L2 菜单：0.25手动，想自动曝光0.75
